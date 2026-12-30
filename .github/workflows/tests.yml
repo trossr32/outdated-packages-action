@@ -1,0 +1,138 @@
+---
+name: Tests
+
+# yamllint disable-line rule:truthy
+on:
+  pull_request:
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  script:
+    name: Check script (.NET ${{ matrix.dotnet-version }})
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        dotnet-version: ['10.*.*', '11.*.*']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ matrix.dotnet-version }}
+
+      - name: Test the vulnerable package check
+        shell: bash
+        run: bash scripts/test-vulnerable-packages.sh
+
+  action:
+    name: Action (.NET ${{ matrix.dotnet-version }})
+    # A pull request from a fork can't be given permission to comment
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dotnet-version: ['10.*.*', '11.*.*']
+    env:
+      LABEL: self-test ${{ github.run_id }} .NET ${{ matrix.dotnet-version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # The action checks out the repository itself, which deletes untracked files from the workspace, so
+      # the samples go in the runner's temporary folder. The action takes full paths as well.
+      #
+      # The .NET sample treats warnings as errors: without special care its restore fails before anything
+      # has been reported.
+      - name: Make sample projects
+        shell: bash
+        run: |
+          samples="$RUNNER_TEMP/samples"
+          . scripts/test-samples.sh
+          strict='<TreatWarningsAsErrors>true</TreatWarningsAsErrors>'
+          dotnet_sample vulnerable Newtonsoft.Json 12.0.1 "$strict"
+          npm_sample vulnerable
+          dotnet_sample clean Newtonsoft.Json 13.0.4 "$strict"
+          npm_sample clean "" 1.2.8
+
+      - name: Vulnerable sample, report only
+        uses: ./
+        with:
+          use-dotnet-outdated: true
+          dotnet-solution-or-project-path: ${{ runner.temp }}/samples/vulnerable/Sample.csproj
+          dotnet-version: ${{ matrix.dotnet-version }}
+          use-npm-outdated: true
+          npm-project-directory: ${{ runner.temp }}/samples/vulnerable
+          check-vulnerable-packages: true
+          comment-label: ${{ env.LABEL }} report
+
+      - name: Vulnerable sample, fail
+        id: fail
+        continue-on-error: true
+        uses: ./
+        with:
+          use-dotnet-outdated: true
+          dotnet-solution-or-project-path: ${{ runner.temp }}/samples/vulnerable/Sample.csproj
+          dotnet-version: ${{ matrix.dotnet-version }}
+          use-npm-outdated: true
+          npm-project-directory: ${{ runner.temp }}/samples/vulnerable
+          check-vulnerable-packages: true
+          fail-on-vulnerable-packages: true
+          comment-label: ${{ env.LABEL }} fail
+
+      - name: Clean sample, fail
+        uses: ./
+        with:
+          use-dotnet-outdated: true
+          dotnet-solution-or-project-path: ${{ runner.temp }}/samples/clean/Sample.csproj
+          dotnet-version: ${{ matrix.dotnet-version }}
+          use-npm-outdated: true
+          npm-project-directory: ${{ runner.temp }}/samples/clean
+          check-vulnerable-packages: true
+          fail-on-vulnerable-packages: true
+          hide-successful-checks: true
+          comment-label: ${{ env.LABEL }} clean
+
+      - name: The vulnerable sample must have failed
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.fail.outcome }}
+        run: |
+          echo "Outcome: $OUTCOME"
+          [ "$OUTCOME" = 'failure' ]
+
+      # All four are there only if the failure came after every report. The comments are deleted again, so
+      # that they don't pile up on the pull request.
+      - name: All comments must have been posted
+        if: ${{ !cancelled() && github.event.pull_request.number }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+            | jq -r --arg label "$LABEL" '.[] | select(.body | startswith("<!-- outdated-packages-action:") and contains(":" + $label + " ")) | [.id, (.body | split("\n")[0])] | @tsv' \
+            > "$RUNNER_TEMP/comments.txt"
+          cat "$RUNNER_TEMP/comments.txt"
+          cut -f1 "$RUNNER_TEMP/comments.txt" | while read -r id; do
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/${id}"
+          done
+          for tag in npm_vulnerable npm_outdated nuget_vulnerable outdated; do
+            for run in report fail; do
+              grep -qF "action:${tag}:${LABEL} ${run} -->" "$RUNNER_TEMP/comments.txt" || { echo "::error::No ${tag} comment from the ${run} run."; missing=1; }
+            done
+          done
+          if grep -F "_vulnerable:${LABEL} clean -->" "$RUNNER_TEMP/comments.txt"; then echo "::error::hide-successful-checks was not respected."; missing=1; fi
+          [ -z "${missing:-}" ]
