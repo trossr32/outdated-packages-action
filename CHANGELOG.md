@@ -1,5 +1,16 @@
 # outdated-packages-action
 
+## 4.1.0
+
+### Minor Changes
+
+- Add optional `check-vulnerable-packages` input to report packages with a published security advisory, whatever the severity and including packages brought in by other packages. It checks whichever of dotnet and npm `use-dotnet-outdated` and `use-npm-outdated` have switched on, and reports in separate PR comments, the job summary and error annotations
+- Add optional `fail-on-vulnerable-packages` input to fail the job when there are findings that have not been accepted, or when the check could not be completed. The job fails in the last step, after all comments have been posted. Outdated packages still never fail the job
+- Findings can be accepted with `NuGetAuditSuppress` (dotnet) or a `.npm-audit-ignore` file (npm)
+- The action now works without a pull request, e.g. for `workflow_dispatch`: reports go to the job summary instead of a comment
+- Document and test the use of .NET 11 through `dotnet-version`. The default is still `10.*.*`
+- Fix the swapped names of the 'Install .NET SDK' and 'Restore packages' steps
+
 ## 4.0.0
 
 ### Major Changes

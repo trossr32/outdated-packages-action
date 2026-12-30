@@ -9,7 +9,11 @@
 # Required environment:
 #   GH_TOKEN          token with pull-requests: write (e.g. ${{ github.token }})
 #   GITHUB_REPOSITORY owner/repo (provided automatically by GitHub Actions)
-#   PR_NUMBER         the pull request number to comment on
+#   PR_NUMBER         the pull request number to comment on. Without one, the body is added to the
+#                     job summary instead (e.g. for workflow_dispatch)
+#
+# Optional environment:
+#   ONLY_UPDATE       'true' to update an existing comment but not create a new one
 #
 set -eu
 
@@ -18,8 +22,9 @@ BODY_FILE="$2"
 MARKER="<!-- outdated-packages-action:${TAG} -->"
 
 if [ -z "${PR_NUMBER:-}" ]; then
-  echo "PR_NUMBER is not set; this action only supports pull request events." >&2
-  exit 1
+  echo "There is no pull request to comment on, so the report is in the job summary."
+  { cat "$BODY_FILE"; printf '\n\n'; } >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+  exit 0
 fi
 
 # Compose the comment body: hidden marker followed by the rendered markdown.
@@ -39,6 +44,8 @@ if [ -n "$existing_id" ]; then
     "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
     -F body=@"$tmp" >/dev/null
   echo "Updated existing comment ${existing_id} (tag: ${TAG})."
+elif [ "${ONLY_UPDATE:-}" = 'true' ]; then
+  echo "Nothing to report and no existing comment to update (tag: ${TAG})."
 else
   gh api --method POST \
     "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \

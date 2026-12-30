@@ -1,7 +1,7 @@
 ---
 # yamllint disable rule:line-length
 name: Outdated nuget/npm package checker
-description: Check for outdated nuget and/or npm packages and comment on the PR with the results
+description: Check for outdated and vulnerable nuget and/or npm packages and comment on the PR with the results
 
 branding:
   icon: 'message-circle'
@@ -22,7 +22,7 @@ inputs:
 
   # dotnet version, defaults to 10.*.*
   dotnet-version:
-    description: .NET version to use
+    description: .NET SDK version to use, e.g. 11.*.* for .NET 11. Any version supported by actions/setup-dotnet can be used.
     required: false
     default: '10.*.*'
 
@@ -43,6 +43,22 @@ inputs:
     description: Path of the npm project directory
     required: false
     default: '.'
+
+  # also check for packages with a published security advisory
+  check-vulnerable-packages:
+    description: >-
+      Check for packages with a published security advisory, including packages brought in by other packages.
+      Checks whichever of dotnet and npm use-dotnet-outdated and use-npm-outdated have switched on.
+    required: false
+    default: 'false'
+
+  # fail the job when the vulnerable package check does not pass
+  fail-on-vulnerable-packages:
+    description: >-
+      Fail the job if check-vulnerable-packages finds a vulnerable package that has not been accepted, or could
+      not be completed. When false, findings are only reported. Outdated packages never fail the job.
+    required: false
+    default: 'false'
 
   # don't add a success comment to the PR when checks are successful
   hide-successful-checks:
@@ -68,6 +84,9 @@ runs:
     # Validate action inputs
     - name: Validate action inputs
       shell: bash
+      env:
+        CHECK_VULNERABLE: ${{ inputs.check-vulnerable-packages }}
+        FAIL_ON_VULNERABLE: ${{ inputs.fail-on-vulnerable-packages }}
       run: |
         echo "use-dotnet-outdated:              ${{ inputs.use-dotnet-outdated }}"
         echo "dotnet-version:                   ${{ inputs.dotnet-version }}"
@@ -76,6 +95,8 @@ runs:
         echo "use-npm-outdated:                 ${{ inputs.use-npm-outdated }}"
         echo "npm-project-directory:            ${{ inputs.npm-project-directory }}"
         echo "hide-successful-checks:           ${{ inputs.hide-successful-checks }}"
+        echo "check-vulnerable-packages:        $CHECK_VULNERABLE"
+        echo "fail-on-vulnerable-packages:      $FAIL_ON_VULNERABLE"
 
         if ([[ "${{ inputs.use-dotnet-outdated }}" == 'true' ]] && [[ -z "${{ inputs.dotnet-solution-or-project-path }}" ]]); then
           echo "dotnet-solution-or-project-path is empty"; error=true;
@@ -85,10 +106,54 @@ runs:
           echo "npm-project-directory is empty"; error=true;
         fi
 
+        # A mistake in these would otherwise look like a check that passed
+        for value in "$CHECK_VULNERABLE" "$FAIL_ON_VULNERABLE"; do
+          if [[ ! "$value" =~ ^(true|false|)$ ]]; then
+            echo "check-vulnerable-packages and fail-on-vulnerable-packages must be true or false"; error=true;
+          fi
+        done
+
+        if [[ "$FAIL_ON_VULNERABLE" == 'true' ]] && [[ "$CHECK_VULNERABLE" != 'true' ]]; then
+          echo "fail-on-vulnerable-packages needs check-vulnerable-packages to be true"; error=true;
+        fi
+
+        if [[ "$CHECK_VULNERABLE" == 'true' ]] && [[ "${{ inputs.use-dotnet-outdated }}" != 'true' ]] && [[ "${{ inputs.use-npm-outdated }}" != 'true' ]]; then
+          echo "check-vulnerable-packages needs use-dotnet-outdated or use-npm-outdated to be true"; error=true;
+        fi
+
         if [ -n "${error}" ]; then
           echo "One or more inputs are invalid"
           exit 1
         fi
+
+    # Vulnerable npm packages. This has to come before NPM install, which can rewrite the lock file
+    - name: NPM vulnerable check
+      if: ${{ inputs.check-vulnerable-packages == 'true' && inputs.use-npm-outdated == 'true' }}
+      id: npm-vulnerable
+      shell: bash
+      env:
+        CHECK_PATH: ${{ inputs.npm-project-directory }}
+        REPORT_FILE: ${{ runner.temp }}/npm-vulnerable.md
+        REPORT_SCOPE: ${{ inputs.comment-label }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        # Only the last step may fail the job, so just note the result here
+        result=failed
+        if bash "${{ github.action_path }}/scripts/check-vulnerable-packages.sh" "" "$CHECK_PATH"; then result=passed; fi
+        echo "result=$result" >> "$GITHUB_OUTPUT"
+
+    - name: NPM vulnerable PR comment
+      if: ${{ inputs.check-vulnerable-packages == 'true' && inputs.use-npm-outdated == 'true' && github.event.pull_request.number }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        TAG: "npm_vulnerable:${{ inputs.comment-label != '' && inputs.comment-label || inputs.npm-project-directory }}"
+        # With hide-successful-checks a pass adds no comment, but it does replace one that lists findings
+        ONLY_UPDATE: ${{ inputs.hide-successful-checks == 'true' && steps.npm-vulnerable.outputs.result == 'passed' }}
+      run: |
+        bash "${{ github.action_path }}/scripts/upsert-pr-comment.sh" "$TAG" "${{ runner.temp }}/npm-vulnerable.md" \
+          || echo "::warning::The vulnerable package report could not be added to the pull request. It is in the job summary."
 
     # NPM outdated
     - name: NPM install
@@ -160,16 +225,50 @@ runs:
         bash "${{ github.action_path }}/scripts/upsert-pr-comment.sh" "$tag" "${{ inputs.npm-project-directory }}/npm_outdated.md"
 
     # Dotnet outdated
-    - name: Restore packages
+    - name: Install .NET SDK
       if: ${{ inputs.use-dotnet-outdated == 'true' }}
       uses: actions/setup-dotnet@v5
       with:
         dotnet-version: ${{ inputs.dotnet-version }}
 
-    - name: Install .NET SDK
+    # Vulnerable nuget packages. This needs the SDK, and comes before the other steps that restore
+    - name: Dotnet vulnerable check
+      if: ${{ inputs.check-vulnerable-packages == 'true' && inputs.use-dotnet-outdated == 'true' }}
+      id: dotnet-vulnerable
+      shell: bash
+      env:
+        CHECK_PATH: ${{ inputs.dotnet-solution-or-project-path }}
+        REPORT_FILE: ${{ runner.temp }}/dotnet-vulnerable.md
+        REPORT_SCOPE: ${{ inputs.comment-label }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        # Only the last step may fail the job, so just note the result here
+        result=failed
+        if bash "${{ github.action_path }}/scripts/check-vulnerable-packages.sh" "$CHECK_PATH" ""; then result=passed; fi
+        echo "result=$result" >> "$GITHUB_OUTPUT"
+
+    - name: Dotnet vulnerable PR comment
+      if: ${{ inputs.check-vulnerable-packages == 'true' && inputs.use-dotnet-outdated == 'true' && github.event.pull_request.number }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        TAG: "nuget_vulnerable:${{ inputs.comment-label != '' && inputs.comment-label || inputs.dotnet-solution-or-project-path }}"
+        # With hide-successful-checks a pass adds no comment, but it does replace one that lists findings
+        ONLY_UPDATE: ${{ inputs.hide-successful-checks == 'true' && steps.dotnet-vulnerable.outputs.result == 'passed' }}
+      run: |
+        bash "${{ github.action_path }}/scripts/upsert-pr-comment.sh" "$TAG" "${{ runner.temp }}/dotnet-vulnerable.md" \
+          || echo "::warning::The vulnerable package report could not be added to the pull request. It is in the job summary."
+
+    # A project that treats warnings as errors does not restore if it has a vulnerable package. When the check
+    # above has reported that, keep it a warning here so that the outdated packages are reported as well.
+    # dotnet-outdated sets the same two properties for its own restore.
+    - name: Restore packages
       if: ${{ inputs.use-dotnet-outdated == 'true' }}
       shell: bash
-      run: dotnet restore ${{ inputs.dotnet-solution-or-project-path }}
+      env:
+        EXTRA_ARGUMENTS: ${{ inputs.check-vulnerable-packages == 'true' && '-p:TreatWarningsAsErrors=false -p:WarningsAsErrors=' || '' }}
+      run: dotnet restore ${{ inputs.dotnet-solution-or-project-path }} $EXTRA_ARGUMENTS
 
     - name: Install dotnet outdated tool
       if: ${{ inputs.use-dotnet-outdated == 'true' }}
@@ -245,3 +344,14 @@ runs:
         # Make the comment identifier unique per matrix variant so parallel jobs don't overwrite each other
         tag="outdated:${{ inputs.comment-label != '' && inputs.comment-label || inputs.dotnet-solution-or-project-path }}"
         bash "${{ github.action_path }}/scripts/upsert-pr-comment.sh" "$tag" "outdated.md"
+
+    # Keep this last, so that everything has been reported by the time the job fails
+    - name: Fail on vulnerable packages
+      if: >-
+        ${{ inputs.check-vulnerable-packages == 'true' && inputs.fail-on-vulnerable-packages == 'true' && (
+        (inputs.use-npm-outdated == 'true' && steps.npm-vulnerable.outputs.result != 'passed') ||
+        (inputs.use-dotnet-outdated == 'true' && steps.dotnet-vulnerable.outputs.result != 'passed')) }}
+      shell: bash
+      run: |
+        echo "::error title=Vulnerable packages::Vulnerable packages were found, or the check could not be completed. The job summary has the details."
+        exit 1
